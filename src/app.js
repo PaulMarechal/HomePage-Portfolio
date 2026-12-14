@@ -1,11 +1,11 @@
 import './style.css'
 import * as THREE from 'three'
-import * as dat from 'lil-gui'
-import gsap from 'gsap'
-import CircleType from 'circletype'
-import Darkmode from 'darkmode-js';
-// import noise from 'noise-library';
-// import CircleType from `circletype`;
+import { initCursor } from './cursor'
+import { createSculptureReaction, REACTION_STRENGTH } from './sculpture-reaction.mjs'
+import { createSculpturePresses, MAX_SURFACE_PRESSES } from './sculpture-press.mjs'
+
+initCursor()
+const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)')
 
 /**
  * Perlin noise 
@@ -142,11 +142,20 @@ const rotation = `
 // Vertext shader test 
 const vertexShader = `  
   varying vec3 vNormal;
+  varying vec3 vSurfaceDirection;
   
   uniform float uTime;
   uniform float uSpeed;
   uniform float uNoiseDensity;
   uniform float uNoiseStrength;
+  uniform float uReaction;
+  uniform float uReactionTime;
+  uniform vec3 uPressPoints[${MAX_SURFACE_PRESSES}];
+  uniform vec3 uPressDirections[${MAX_SURFACE_PRESSES}];
+  uniform vec4 uPressShapes[${MAX_SURFACE_PRESSES}];
+  uniform vec3 uPressTangents[${MAX_SURFACE_PRESSES}];
+  uniform vec3 uPressStretches[${MAX_SURFACE_PRESSES}];
+  uniform float uPressAmounts[${MAX_SURFACE_PRESSES}];
     uniform float uFrequency;
   uniform float uAmplitude;
   
@@ -161,8 +170,59 @@ const vertexShader = `
     vec3 pos = position + (normal * distortion);
     float angle = sin(uv.y * uFrequency + t) * uAmplitude;
     pos = rotateY(pos, angle);    
+    if (uReaction > 0.0) {
+      float ripple = pnoise(normal * 3.5 + vec3(uReactionTime * 0.8), vec3(10.0));
+      pos += normal * ripple * 0.14 * uReaction;
+      pos = rotateY(pos, sin(position.y * 3.0 + uReactionTime * 4.0) * 0.08 * uReaction);
+    }
     
-    vNormal = normal;
+    // A soft, local indentation around each contact; the opposite side stays intact.
+    float indentation = 0.0;
+    vec3 dentDisplacement = vec3(0.0);
+    vec3 dentGradient = vec3(0.0);
+    vec3 stretchDisplacement = vec3(0.0);
+    vec3 stretchGradient = vec3(0.0);
+    for (int i = 0; i < ${MAX_SURFACE_PRESSES}; i++) {
+      // Pull a broad patch of material, leaving the far side almost untouched.
+      float pullAlignment = dot(normal, uPressPoints[i]);
+      float pullInfluence = exp(-3.0 * (1.0 - pullAlignment));
+      stretchDisplacement += uPressStretches[i] * pullInfluence;
+      stretchGradient -= 3.0 * pullInfluence * dot(normal, uPressStretches[i])
+          * (uPressPoints[i] - normal * pullAlignment);
+      if (abs(uPressAmounts[i]) > 0.00001) {
+        float alignment = clamp(dot(normal, uPressPoints[i]), -1.0, 1.0);
+        vec4 shape = uPressShapes[i];
+        vec3 tangent = uPressTangents[i];
+        vec3 bitangent = cross(uPressPoints[i], tangent);
+        vec3 axisX = cos(shape.w) * tangent + sin(shape.w) * bitangent;
+        vec3 axisY = cross(uPressPoints[i], axisX);
+        float x = dot(normal, axisX);
+        float y = dot(normal, axisY);
+        vec3 tangentX = axisX - normal * x;
+        vec3 tangentY = axisY - normal * y;
+        float metric = max(0.0, 1.0 - alignment + 0.5 * ((shape.z - 1.0) * x * x + (1.0 / shape.z - 1.0) * y * y));
+        // A rotated, gently irregular footprint makes each new press feel organic.
+        float contour = 1.0 + 0.16 * sin(6.0 * x + shape.w) * sin(5.0 * y - shape.w);
+        vec3 contourGradient = 0.96 * cos(6.0 * x + shape.w) * sin(5.0 * y - shape.w) * tangentX
+            + 0.8 * sin(6.0 * x + shape.w) * cos(5.0 * y - shape.w) * tangentY;
+        vec3 footprintGradient = uPressPoints[i] - normal * alignment
+            - (shape.z - 1.0) * x * tangentX - (1.0 / shape.z - 1.0) * y * tangentY;
+        float influence = exp(-shape.y * metric * contour);
+        float depth = shape.x * uPressAmounts[i] * influence;
+        indentation += abs(depth);
+        dentDisplacement += uPressDirections[i] * depth;
+        dentGradient += depth * shape.y * (footprintGradient * contour - metric * contourGradient)
+            * max(0.0, -dot(normal, uPressDirections[i]));
+      }
+    }
+    // Cap overlapping contacts to avoid collapsing or inverting the surface.
+    float pressureLimit = min(1.0, 0.38 / max(indentation, 0.0001));
+    float stretchLimit = min(1.0, 0.32 / max(length(stretchDisplacement), 0.0001));
+    vNormal = normalize(normal + (dentGradient * pressureLimit + stretchGradient * stretchLimit) / max(length(pos), 0.5));
+    // Push into the screen along the contact ray, keeping the dent under the cursor.
+    pos += dentDisplacement * pressureLimit;
+    pos += stretchDisplacement * stretchLimit;
+    vSurfaceDirection = normal;
 
     gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.);
   }  
@@ -172,13 +232,12 @@ const vertexShader = `
 // fragment Shader test 
 const fragmentShader = `
   varying vec3 vNormal;
-  
-  uniform float uTime;
+  uniform float uColorShift;
   
   void main() {
-    vec3 color = vec3(1.0);
-    
-    gl_FragColor = vec4(vNormal, 1.0);
+    // Keep the original palette at rest, with a gentle hue variation on input.
+    vec3 color = mix(vNormal, vNormal.zxy, 0.28 * uColorShift);
+    gl_FragColor = vec4(color, 1.0);
   }  
 `;
 
@@ -280,6 +339,15 @@ const material5 = new THREE.ShaderMaterial({
         uSpeed: { value: settings.speed },
         uNoiseDensity: { value: settings.density },
         uNoiseStrength: { value: settings.strength },
+        uReaction: { value: 0 },
+        uReactionTime: { value: 0 },
+        uColorShift: { value: 0 },
+        uPressPoints: { value: Array.from({ length: MAX_SURFACE_PRESSES }, () => new THREE.Vector3(0, 0, 1)) },
+        uPressDirections: { value: Array.from({ length: MAX_SURFACE_PRESSES }, () => new THREE.Vector3(0, 0, -1)) },
+        uPressShapes: { value: Array.from({ length: MAX_SURFACE_PRESSES }, () => new THREE.Vector4(0.34, 24, 1, 0)) },
+        uPressTangents: { value: Array.from({ length: MAX_SURFACE_PRESSES }, () => new THREE.Vector3(1, 0, 0)) },
+        uPressStretches: { value: Array.from({ length: MAX_SURFACE_PRESSES }, () => new THREE.Vector3()) },
+        uPressAmounts: { value: new Float32Array(MAX_SURFACE_PRESSES) },
         // uFrequency: { value: settings.frequency },
         // uAmplitude: { value: settings.amplitude },
       },
@@ -444,7 +512,8 @@ const particlesMaterial = new THREE.PointsMaterial({
     // color: 0x000000,
     // sizeAttenuation: true, 
     // size: 0.04
-    map: createCircleTexture('#000000', 256),
+    map: createCircleTexture('#ffffff', 256),
+    color: '#000000',
     size: 0.05,
     transparent: true,
     depthWrite: false
@@ -466,51 +535,11 @@ scene.add(directionalLight)
  */
 const canvas3D = document.querySelector(".canvas3D");
 
+// The CSS container is the source of truth at every viewport size.
 const sizes = {
-  width: ((window.innerWidth / 12) * 11) + 14, 
-  height: ((window.innerHeight / 12) * 11) - 6
+    width: Math.max(1, canvas3D.clientWidth),
+    height: Math.max(1, canvas3D.clientHeight)
 }
-
-
-const body = document.querySelector(".body")
-body.style.display = "grid"
-if(/Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent) && window.matchMedia("(orientation: portrait)").matches) {
-  // body.style.width = window.innerWidth
-  // body.style.gridTemplateColumns = "0.1fr 0.3fr repeat(3, 1fr) 0.3fr 0.1fr"
-  // document.querySelector("body").style.border = "1px solid #000"
-  // body.style.gridTemplateColumns = `${window.innerWidth * 0.05}px ${window.innerWidth * 0.15}px repeat(3, ${(window.innerWidth * 0.2)}px) ${window.innerWidth * 0.15}px ${window.innerWidth * 0.05}px`
-  // body.style.gridTeemplateRows = "0.1fr 0.2fr repeat(4, 1fr) 0.2fr 0.1fr"
-  // body.style.gridTemplateRows = `${window.innerHeight * 0.02}px ${window.innerHeight * 0.034}px repeat(4, ${window.innerHeight * 0.2}px) ${window.innerHeight * 0.034}px ${window.innerWidth * 0.02}px`
-} else if(/Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent) && window.matchMedia("(orientation: landscape)").matches){
-  // const sizes = {
-  //   width: window.innerWidth, 
-  //   height: window.innerHeight
-  // }
-  // body.style.gridTemplateColumns = "0.3fr repeat(4, 0.8fr) 0.2fr repeat(4, 0.8fr) 1fr"
-  // body.style.gridTemplateRows = "0.1fr 0.6fr repeat(5, 1fr) 0.5fr 0.3fr"
-  // canvas3D.style.gridArea = "2 / 2 / 9 / 10"
-
-} else {
-  body.style.gridTemplateColumns = `${((window.innerWidth / 11) * 0.5) - 10}px repeat(4, ${(window.innerWidth / 11) + ((window.innerWidth / 11) * 0.245)}px) repeat(2, ${(window.innerWidth / 11) * 0.1}px) repeat(4, ${(window.innerWidth / 11) + ((window.innerWidth / 11) * 0.245)}px) ${((window.innerWidth / 11) * 0.5) - 20}px`
-  body.style.gridTemplateRows = `${((window.innerHeight / 11) * 0.5) - 8 }px repeat(10, ${window.innerHeight / 11}px) ${(window.innerHeight / 11) * 0.5}px`
-}
-
-
-window.addEventListener('resize', () =>
-{
-    // Update sizes
-    sizes.width = window.innerWidth * 0.9
-    sizes.height = window.innerHeight * 0.9
-
-    // Update camera
-    camera.aspect = sizes.width / sizes.height
-    camera.updateProjectionMatrix()
-
-    // Update renderer
-    renderer.setSize(sizes.width, sizes.height)
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
-})
-
 
 /**
  * Camera
@@ -531,346 +560,330 @@ const renderer = new THREE.WebGLRenderer({
     canvas: canvas, 
     alpha: true
 })
-renderer.setSize(sizes.width, sizes.height)
-renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
+function resizeScene() {
+    sizes.width = Math.max(1, canvas3D.clientWidth)
+    sizes.height = Math.max(1, canvas3D.clientHeight)
+    camera.aspect = sizes.width / sizes.height
+    // Keep the central sculpture in frame on narrow screens.
+    camera.position.z = 2.19 + 3.81 / Math.min(1, camera.aspect)
+    camera.updateProjectionMatrix()
+    renderer.setSize(sizes.width, sizes.height, false)
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
+}
 
-/**
- * Scroll
-*/
-let scrollY = window.scrollY
-let currentSection = 0 
+resizeScene()
+new ResizeObserver(resizeScene).observe(canvas3D)
+window.addEventListener('resize', resizeScene)
 
-window.addEventListener('scroll', () => {
+// Parallax uses the canvas bounds, rather than the whole document.
+const cursor = { x: 0, y: 0 }
+window.addEventListener('pointermove', (event) => {
+    if (event.pointerType === 'touch' || reducedMotion.matches) return
+    const bounds = canvas.getBoundingClientRect()
+    cursor.x = Math.max(-0.5, Math.min(0.5, (event.clientX - bounds.left) / bounds.width - 0.5))
+    cursor.y = Math.max(-0.5, Math.min(0.5, (event.clientY - bounds.top) / bounds.height - 0.5))
+})
+function resetParallax() {
+    cursor.x = 0
+    cursor.y = 0
+}
+window.addEventListener('blur', resetParallax)
+document.documentElement.addEventListener('pointerleave', resetParallax)
+reducedMotion.addEventListener('change', resetParallax)
 
-    scrollY = window.scrollY
+// Test the central sculpture in canvas coordinates, including after scrolling
+// or resizing. A base sphere avoids raycasting its dense, shader-deformed mesh.
+const reaction = createSculptureReaction()
+const surfacePresses = createSculpturePresses()
+const raycaster = new THREE.Raycaster()
+const pointer = new THREE.Vector2()
+const localRay = new THREE.Ray()
+const inverseWorld = new THREE.Matrix4()
+mesh6.geometry.computeBoundingSphere()
+const restPosition = mesh6.position.clone()
+const restScale = mesh6.scale.clone()
+let hoveringSculpture = false
+let lastHoverReaction = -Infinity
+let sculpturePress = null
 
-    const newSection = Math.round(scrollY / sizes.height)
+function surfaceBounds(event) {
+    const target = document.elementFromPoint(event.clientX, event.clientY) || event.target
+    if (target instanceof Element && target.closest('a, button, input, select, textarea')) return null
+    const bounds = canvas.getBoundingClientRect()
+    if (event.clientX < bounds.left || event.clientX > bounds.right ||
+        event.clientY < bounds.top || event.clientY > bounds.bottom) return null
+    return bounds
+}
 
-        // test 
+function updateSurfaceRay(event, bounds) {
+    pointer.set(
+        (event.clientX - bounds.left) / bounds.width * 2 - 1,
+        -(event.clientY - bounds.top) / bounds.height * 2 + 1
+    )
+    camera.updateWorldMatrix(true, false)
+    mesh6.updateWorldMatrix(true, false)
+    raycaster.setFromCamera(pointer, camera)
+    inverseWorld.copy(mesh6.matrixWorld).invert()
+    localRay.copy(raycaster.ray).applyMatrix4(inverseWorld)
+}
 
-        var lastScrollTop = 0;
+function hitsSculpture(event) {
+    const bounds = surfaceBounds(event)
+    if (!bounds) return false
+    updateSurfaceRay(event, bounds)
+    return localRay.intersectsSphere(mesh6.geometry.boundingSphere)
+}
 
-        window.addEventListener("scroll", function(){ 
-        var st = window.pageYOffset || newSection; 
-
-        if (st > lastScrollTop ){
-            //   alert('down')
-            // camera.position.z += 0.5
-            // camera.rotation.y += 0.0001
-
-        } else {
-            //   alert('up')
-            // camera.rotation.y -= 0.0001
-
-            // camera.position.z -= 0.5
+// Pick the visible, deformed surface rather than an undeformed sphere. This
+// one-pixel render encodes the original surface direction at the contact point.
+// It runs on presses and held drags; hover keeps its inexpensive sphere test.
+const pickTarget = new THREE.WebGLRenderTarget(1, 1, {
+    minFilter: THREE.NearestFilter,
+    magFilter: THREE.NearestFilter,
+    stencilBuffer: false
+})
+const pickScene = new THREE.Scene()
+const pickCamera = camera.clone()
+const pickMesh = new THREE.Mesh(mesh6.geometry, new THREE.ShaderMaterial({
+    vertexShader,
+    fragmentShader: `
+        varying vec3 vSurfaceDirection;
+        void main() {
+            gl_FragColor = vec4(normalize(vSurfaceDirection) * 0.5 + 0.5, 1.0);
         }
-        lastScrollTop = st <= 0 ? 0 : st; // For Mobile or negative scrolling
-        }, false);
+    `,
+    uniforms: material5.uniforms,
+    toneMapped: false
+}))
+pickMesh.matrixAutoUpdate = false
+pickMesh.frustumCulled = false
+pickScene.add(pickMesh)
+const pickPixel = new Uint8Array(4)
+const previousClearColor = new THREE.Color()
 
-        // fin test 
+function pickSculpture(event) {
+    const bounds = surfaceBounds(event)
+    if (!bounds) return null
+    updateSurfaceRay(event, bounds)
+    pickCamera.copy(camera, false)
+    pickCamera.matrixAutoUpdate = false
+    pickCamera.matrix.copy(camera.matrixWorld)
+    pickCamera.matrixWorldNeedsUpdate = true
+    pickCamera.setViewOffset(
+        canvas.width, canvas.height,
+        Math.min(canvas.width - 1, Math.floor((event.clientX - bounds.left) / bounds.width * canvas.width)),
+        Math.min(canvas.height - 1, Math.floor((event.clientY - bounds.top) / bounds.height * canvas.height)),
+        1, 1
+    )
+    pickMesh.matrix.copy(mesh6.matrixWorld)
+    pickMesh.matrixWorldNeedsUpdate = true
+    const previousTarget = renderer.getRenderTarget()
+    const previousAlpha = renderer.getClearAlpha()
+    renderer.getClearColor(previousClearColor)
+    try {
+        renderer.setRenderTarget(pickTarget)
+        renderer.setClearColor(0x000000, 0)
+        renderer.clear()
+        renderer.render(pickScene, pickCamera)
+        renderer.readRenderTargetPixels(pickTarget, 0, 0, 1, 1, pickPixel)
+    } finally {
+        renderer.setRenderTarget(previousTarget)
+        renderer.setClearColor(previousClearColor, previousAlpha)
+    }
+    if (pickPixel[3] === 0) return null
+    return {
+        point: new THREE.Vector3(
+            pickPixel[0] / 255 * 2 - 1,
+            pickPixel[1] / 255 * 2 - 1,
+            pickPixel[2] / 255 * 2 - 1
+        ).normalize(),
+        direction: localRay.direction.clone()
+    }
+}
 
-    if(newSection != currentSection){
-        currentSection = newSection
+function activateSculpture(contact) {
+    const now = performance.now() / 1000
+    reaction.trigger(REACTION_STRENGTH.click, now)
+    if (contact) surfacePresses.trigger(contact.point, now, contact.direction)
+}
 
-        gsap.to(
-            sectionMeshes[currentSection].rotation,
-            {
-                duration: 1.5, 
-                ease: 'power2.inOut',
-                x: '+=6', 
-                y: '+=3', 
-                z: '+=1.5'
-            }
-        )
+function activateSculptureFromKeyboard() {
+    const bounds = canvas.getBoundingClientRect()
+    activateSculpture(pickSculpture({
+        target: canvas3D,
+        clientX: bounds.left + bounds.width / 2,
+        clientY: bounds.top + bounds.height / 2
+    }))
+}
+
+let ignoredNativeClick = null
+
+function finishSculpturePress(event) {
+    const press = sculpturePress
+    if (!press) return
+    sculpturePress = null
+    surfacePresses.release(press.handle, performance.now() / 1000)
+    document.documentElement.classList.remove('sculpture-dragging')
+    if (canvas3D.hasPointerCapture(press.pointerId)) canvas3D.releasePointerCapture(press.pointerId)
+    if (event?.type === 'pointerup') {
+        ignoredNativeClick = { x: event.clientX, y: event.clientY, until: performance.now() + 500 }
+    }
+}
+
+// Coalesce pointer events and update the contact at most 30 times per second.
+// A spring follows these targets at display frame rate without velocity jumps.
+function updateSculptureDrag(now) {
+    const press = sculpturePress
+    if (!press || now - press.lastPick < 1 / 30) return
+    const delta = now - press.lastPick
+    press.lastPick = now
+    const contact = pickSculpture({ target: canvas3D, clientX: press.x, clientY: press.y })
+    const drag = new THREE.Vector3()
+    let speed = 0
+    if (contact) {
+        // Convert displacement from the initial press into sculpture coordinates.
+        // Screen displacement avoids stretching from idle rotation alone.
+        const distance = camera.getWorldPosition(new THREE.Vector3()).distanceTo(mesh6.getWorldPosition(new THREE.Vector3()))
+        const unitsPerPixel = 2 * distance * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) / canvas.getBoundingClientRect().height
+        speed = Math.hypot(press.x - press.sampleX, press.y - press.sampleY) * unitsPerPixel / delta
+        drag.set((press.x - press.startX) * unitsPerPixel, (press.startY - press.y) * unitsPerPixel, 0)
+            .applyQuaternion(camera.getWorldQuaternion(new THREE.Quaternion()))
+            .applyMatrix3(new THREE.Matrix3().setFromMatrix4(inverseWorld))
+    }
+    press.sampleX = press.x
+    press.sampleY = press.y
+    surfacePresses.move(press.handle, contact?.point || null, now, contact?.direction, drag, speed)
+    hoveringSculpture = Boolean(contact)
+}
+
+document.addEventListener('pointermove', (event) => {
+    if (sculpturePress && event.pointerId === sculpturePress.pointerId) {
+        if (event.pointerType === 'mouse' && !(event.buttons & 1)) {
+            finishSculpturePress()
+        } else {
+            sculpturePress.x = event.clientX
+            sculpturePress.y = event.clientY
+            return
+        }
+    }
+    if (event.pointerType === 'touch') return
+    const hovering = hitsSculpture(event)
+    const now = performance.now() / 1000
+    if (hovering && !hoveringSculpture && now - lastHoverReaction > 0.6) {
+        reaction.trigger(REACTION_STRENGTH.hover, now)
+        lastHoverReaction = now
+    }
+    hoveringSculpture = hovering
+}, { passive: true })
+
+document.addEventListener('pointerdown', (event) => {
+    ignoredNativeClick = null
+    if (!event.isPrimary) {
+        finishSculpturePress()
+        return
+    }
+    if (event.button !== 0 || sculpturePress) return
+    const contact = pickSculpture(event)
+    if (!contact) return
+    const now = performance.now() / 1000
+    const handle = surfacePresses.begin(contact.point, now, contact.direction)
+    if (handle === null) return
+    sculpturePress = {
+        pointerId: event.pointerId,
+        pointerType: event.pointerType,
+        handle,
+        x: event.clientX,
+        y: event.clientY,
+        startX: event.clientX,
+        startY: event.clientY,
+        sampleX: event.clientX,
+        sampleY: event.clientY,
+        lastPick: now
+    }
+    hoveringSculpture = true
+    reaction.trigger(REACTION_STRENGTH.click, now)
+    document.documentElement.classList.add('sculpture-dragging')
+    // Capture also covers presses that start on the overlaid headings.
+    try { canvas3D.setPointerCapture(event.pointerId) } catch { /* Synthetic or already-cancelled pointer. */ }
+    if (event.pointerType !== 'touch' && event.cancelable) event.preventDefault()
+}, { passive: false })
+
+document.addEventListener('pointerup', (event) => {
+    if (sculpturePress?.pointerId === event.pointerId) finishSculpturePress(event)
+}, { passive: true })
+
+document.addEventListener('pointercancel', (event) => {
+    if (sculpturePress?.pointerId === event.pointerId) finishSculpturePress()
+})
+canvas3D.addEventListener('lostpointercapture', (event) => {
+    if (sculpturePress?.pointerId === event.pointerId) finishSculpturePress()
+})
+
+// Only a gesture that starts on the actual sculpture takes over touch scrolling.
+// Blank canvas areas and links retain their normal browser gestures.
+for (const type of ['touchstart', 'touchmove']) {
+    document.addEventListener(type, (event) => {
+        if (event.touches.length > 1) finishSculpturePress()
+        else if (sculpturePress?.pointerType === 'touch' && event.cancelable) event.preventDefault()
+    }, { passive: false })
+}
+
+document.addEventListener('dragstart', (event) => {
+    if (sculpturePress) event.preventDefault()
+})
+
+// Releasing a captured drag over a link must not activate that link.
+document.addEventListener('click', (event) => {
+    if (event.detail > 0 && ignoredNativeClick && performance.now() < ignoredNativeClick.until &&
+        Math.hypot(event.clientX - ignoredNativeClick.x, event.clientY - ignoredNativeClick.y) < 4) {
+        ignoredNativeClick = null
+        event.preventDefault()
+        event.stopPropagation()
+    }
+}, true)
+
+document.addEventListener('click', (event) => {
+    if (event.detail === 0 && event.target === canvas3D) activateSculptureFromKeyboard()
+})
+
+canvas3D.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault()
+        if (!event.repeat) activateSculptureFromKeyboard()
+    }
+})
+document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') finishSculpturePress()
+})
+
+function resetSculptureHover() {
+    hoveringSculpture = false
+    finishSculpturePress()
+}
+document.documentElement.addEventListener('pointerleave', resetSculptureHover)
+window.addEventListener('resize', resetSculptureHover)
+window.addEventListener('blur', () => {
+    resetSculptureHover()
+    reaction.reset()
+    surfacePresses.reset()
+})
+document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+        resetSculptureHover()
+        reaction.reset()
+        surfacePresses.reset()
     }
 })
 
-
-
-/**
- * Cursor
-*/
-const cursor = {}
-cursor.x = 0
-cursor.y = 0
-
-window.addEventListener('mousemove', () => {
-    cursor.x = event.clientX / sizes.width - 0.5
-    cursor.y = event.clientY / sizes.height - 0.5
+// A single theme state keeps the canvas, labels and controls consistent.
+const backgroundButton = document.querySelector('#change-background')
+backgroundButton.addEventListener('click', () => {
+    const isDark = document.body.classList.toggle('theme-dark')
+    backgroundButton.setAttribute('aria-pressed', String(isDark))
+    backgroundButton.setAttribute('aria-label', isDark ? 'Activer le thème clair' : 'Activer le thème sombre')
+    scene.background.set(isDark ? '#111111' : '#ffffff')
+    particlesMaterial.color.set(isDark ? '#ffffff' : '#000000')
 })
-
-
-///////////////////
-// Custom cursor //
-///////////////////
-// var cursor = document.querySelector('.cursor');
-var cursorinner = document.querySelector('.cursor2');
-var a = document.querySelectorAll('a');
-
-// round text cursor test 2 
-const cursorOuter = document.querySelector(".cursor--large");
-const cursorInner = document.querySelector(".cursor--small");
-const cursorTextContainerEl = document.querySelector(".cursor--text");
-const cursorTextEl = cursorTextContainerEl.querySelector(".text");
-
-const hoverItems = document.querySelectorAll(".cursor-hover-item");
-const hoverEffectDuration = 0.3;
-let isHovered = false;
-
-const cursorRotationDuration = 8;
-
-let circleType = new CircleType(cursorTextEl);
-circleType.radius(50);
-
-hoverItems.forEach((item) => {
-  item.addEventListener("pointerenter", handlePointerEnter);
-  item.addEventListener("pointerleave", handlePointerLeave);
-});
-
-let mouse = {
-  x: -100,
-  y: -100,
-};
-
-document.body.addEventListener("pointermove", updateCursorPosition);
-
-function updateCursorPosition(e) {
-  mouse.x = e.pageX;
-  mouse.y = e.pageY;
-}
-
-function updateCursor() {
-  gsap.set([cursorInner, cursorTextContainerEl], {
-    x: mouse.x,
-    y: mouse.y,
-  });
-
-  gsap.to(cursorOuter, {
-    duration: 0.15,
-    x: mouse.x,
-    y: mouse.y,
-  });
-
-  if (!isHovered) {
-    gsap.to(cursorTextContainerEl, hoverEffectDuration, {
-      opacity: 0,
-      scale: 1.2,
-    });
-    gsap.set(cursorTextContainerEl, {
-      rotate: 0,
-    });
-  }
-
-  requestAnimationFrame(updateCursor);
-}
-
-updateCursor();
-
-function handlePointerEnter(e) {
-  isHovered = true;
-
-  const target = e.currentTarget;
-  const cursorTextRepeatTimes = target.getAttribute("data-cursor-text-repeat");
-  const cursorText = returnMultipleString(
-    target.getAttribute("data-cursor-text"),
-    cursorTextRepeatTimes
-  );
-
-  gsap.fromTo(
-    cursorTextContainerEl,
-    {
-      rotate: 0,
-    },
-    {
-      duration: cursorRotationDuration,
-      rotate: 360,
-      ease: "none",
-      repeat: -1,
-    }
-  );
-
-  circleType.destroy();
-  cursorTextEl.innerHTML = cursorText;
-  circleType = new CircleType(cursorTextEl);
-  // circleType.forceHeight();
-
-  gsap.to(cursorInner, hoverEffectDuration, {
-    scale: 2,
-  });
-  gsap.fromTo(
-    cursorTextContainerEl,
-    hoverEffectDuration,
-    {
-      scale: 1.2,
-      opacity: 0,
-      
-    },
-    {
-      delay: hoverEffectDuration * 0.75,
-      scale: 1,
-      opacity: 1,
-    }
-  );
-  gsap.to(cursorOuter, hoverEffectDuration, {
-    scale: 1.2,
-    opacity: 0,
-  });
-    
-}
-
-function handlePointerLeave() {
-  isHovered = false;
-  gsap.to([cursorInner, cursorOuter], hoverEffectDuration, {
-    scale: 1,
-    opacity: 1,
-  });
-}
-
-function returnMultipleString(string, count) {
-  let s = "";
-  for (let i = 0; i < count; i++) {
-    s += ` ${string} `;
-  }
-  return s;
-}
-// fin round text cursor test 2 
-
-// Button Day - Night
-var backgroundButton = document.querySelector('#change-background');
-const classess = backgroundButton.classList;
-
-backgroundButton.addEventListener('click', function(){
-    const result = classess.toggle("Night");
-    var canvasBorder = document.querySelector('canvas.webgl')
-    var cursorTextColor = document.querySelector('.cursor--text')
-    var cursorSmallColor = document.querySelector('.cursor--small')
-    var cursorLargeColor = document.querySelector('.cursor--large')
-    var tablerIconGit = document.querySelector('.icon-tabler-brand-github')
-    var tablerIconLink = document.querySelector('.icon-tabler-brand-linkedin')
-    var tablerIconSun = document.querySelector('.linkDayNight')
-    var iconSun = document.querySelector('.icon-tabler-sun')
-    var tablerIconMail = document.querySelector('.icon-tabler-mail')
-    // console.log(cursorColor);
-
-    if (result) {
-        // Night
-        darkmode.toggle();
-        scene.background = new THREE.Color( '#000' );
-        // document.body.style.border = 'solid 1px #fff'; 
-        canvasBorder.style.border = 'solid 1px #fff'; 
-        canvasBorder.style.borderRadius = '20px';
-        particlesMaterial.map = createCircleTexture('#fff', 256);
-        cursorTextColor.style.color = '#fff';
-        cursorSmallColor.style.background = '#000';
-        cursorLargeColor.style.border = '2px solid #fff';
-        // console.log(body)
-        document.querySelector("body").style.background = "#fefefe";
-        // tablerIcon.style.stroke = '#000'
-        tablerIconGit.style.stroke = '#000'
-        tablerIconLink.style.stroke = '#000'
-        iconSun.style.stroke = '#FFF'
-        tablerIconMail.style.stroke = '#000'
-
-        console.log(document.querySelector("body").style.background)
-        document.querySelector(".body").style.background = "#383838!important"
-        // const canvas3D = document.querySelector(".canvas3D");
-
-        function changeColorHoverDark(classOrId){
-          const canvas3D = document.querySelector(classOrId);
-          canvas3D.addEventListener("mouseover", function() {
-            cursorTextColor.style.color = '#fff';
-            cursorSmallColor.style.background = '#000';
-            cursorLargeColor.style.border = '2px solid #fff';
-          });
-  
-          canvas3D.addEventListener("mouseout", function() {
-            cursorTextColor.style.color = '#000';
-            cursorSmallColor.style.background = '#fff';
-            cursorLargeColor.style.border = '2px solid #000';
-          });
-        }
-        // changeColorHoverDark(".canvas3D")
-        // changeColorHoverDark(".nameTitle")
-        // changeColorHoverDark(".creativeDev")
-        // changeColorHoverDark(".portfolioLink")
-        // changeColorHoverDark(".siteLink")  
-        iconSun.style.filter = "invert(1)"
-        
-    } else {
-        // Day
-        scene.background = new THREE.Color( '#fff' );
-        canvasBorder.style.border = 'solid 1px #000'; 
-        particlesMaterial.map = createCircleTexture('#000', 256);
-        cursorTextColor.style.color = '#000';
-        cursorSmallColor.style.background = '#fff';
-        cursorLargeColor.style.border = '2px solid #000';
-        // tablerIcon.style.stroke = '#fff'
-        tablerIconGit.style.stroke = '#fff'
-        tablerIconLink.style.stroke = '#fff'
-        tablerIconMail.style.stroke = '#fff'
-        darkmode.toggle();
-        // iconSun.style.stroke = '#FFF'
-        // iconSun.style.filter = "invert(1)"
-        iconSun.style.filter ="none"
-
-    }
-});
-
-/**
- * Hover redirect icon
- */
-const iconesRedirect = document.querySelectorAll('.icon-tabler');
-console.log(iconesRedirect[0])
-const icone = document.querySelector('.icon')
-
-iconesRedirect.forEach(icone => {
-    icone.addEventListener('mouseover', () => {
-      if(icone.classList.contains('icon-tabler-sun')){
-        icone.style.stroke = "#FFF"
-      } else {
-        icone.style.stroke = "#000"
-        icone.style.zIndex = "999999"
-        icone.classList.add("hoverIconRedirect")
-        icone.classList.remove("normalIcon")
-      }
-    });
-    icone.addEventListener('mouseout', () => {
-        if(icone.classList.contains('icon-tabler-sun')){
-          icone.style.stroke = "#000"
-        } else {
-          icone.style.stroke = "#FFF"
-          icone.classList.remove("hoverIconRedirect")
-          icone.classList.add("normalIcon")
-        }
-    });
-});
- 
-const darkmode =  new Darkmode();
-
-
-// const icons = document.querySelectorAll(".icon");
-// console.log(darkmode.isActivated())
-// if(darkmode.isActivated()){
-//   icons.forEach(function(icon) {
-//     console.log('yo')
-//     if(icon.classList.contains("icon-tabler-sun")){
-//       console.log(icon)
-//       icon.style.stroke = "#000!important"
-//     } else {
-//       console.log(icon)
-//       icon.style.stroke = "#FFF";
-//     }
-//   });
-// } else {  
-//   icons.forEach(function(icon) {
-//     console.log("yooooo")
-//     if(icon.classList.contains("icon-tabler-sun")){
-//       icon.style.stroke = "#000"
-//     } else {
-//       icon.style.stroke = "#FFF";
-//     }
-//   });
-// }
 
 
 /**
@@ -882,11 +895,10 @@ let previousTime = 0
 const tick = () =>
 {
     const elapsedTime = clock.getElapsedTime()
-    const deltaTime = elapsedTime - previousTime
+    const deltaTime = reducedMotion.matches ? 0 : Math.min(elapsedTime - previousTime, 0.05)
     previousTime = elapsedTime
 
     // Animate Camera 
-    camera.position.y = - scrollY / sizes.height * objectsDistance
 
     const parallaxX = cursor.x * 0.5
     const parallaxY = - cursor.y * 0.5
@@ -903,6 +915,34 @@ const tick = () =>
 
     sectionMeshes[4].rotation.x += deltaTime * 0.06
     sectionMeshes[4].rotation.z += deltaTime * 0.05
+
+    const { amount, bounce } = reaction.sample(performance.now() / 1000)
+    const movement = reducedMotion.matches ? 0 : bounce
+    material5.uniforms.uReaction.value = reducedMotion.matches ? 0 : amount
+    material5.uniforms.uReactionTime.value = elapsedTime
+    material5.uniforms.uColorShift.value = amount
+    surfacePresses.sample(performance.now() / 1000).forEach((press, index) => {
+        material5.uniforms.uPressAmounts.value[index] = press && !reducedMotion.matches ? press.amount : 0
+        const stretch = material5.uniforms.uPressStretches.value[index]
+        if (press && !reducedMotion.matches) stretch.copy(press.stretch)
+        else stretch.set(0, 0, 0)
+        if (press) {
+            material5.uniforms.uPressPoints.value[index].copy(press.point)
+            material5.uniforms.uPressDirections.value[index].copy(press.direction)
+            material5.uniforms.uPressTangents.value[index].copy(press.tangent)
+            material5.uniforms.uPressShapes.value[index].set(
+                press.shape.depth, press.shape.falloff, press.shape.aspect, press.shape.angle
+            )
+        }
+    })
+    mesh6.position.y = restPosition.y + movement * 0.09
+    mesh6.scale.set(
+        restScale.x * (1 + movement * 0.055),
+        restScale.y * (1 - movement * 0.075),
+        restScale.z * (1 + movement * 0.035)
+    )
+
+    updateSculptureDrag(performance.now() / 1000)
 
     // Render
     renderer.render(scene, camera)

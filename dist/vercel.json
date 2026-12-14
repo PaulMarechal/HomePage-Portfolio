@@ -1,0 +1,21 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "rewrites": [
+    {
+      "source": "/new_cv/",
+      "destination": "https://www.paulmarechal.xyz/new_cv/"
+    },
+    {
+      "source": "/new_cv/:path*",
+      "destination": "https://www.paulmarechal.xyz/new_cv/:path*"
+    },
+    {
+      "source": "/portfolio/",
+      "destination": "https://www.paulmarechal.xyz/portfolio/"
+    },
+    {
+      "source": "/portfolio/:path*",
+      "destination": "https://www.paulmarechal.xyz/portfolio/:path*"
+    }
+  ]
+}
